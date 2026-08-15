@@ -48,6 +48,8 @@ defmodule OrangePiZero3W.HDRProfile do
     hlg: 1 <<< 3
   }
 
+  @dynamic_range_bits Map.values(@dynamic_ranges)
+
   @pixel_formats %{
     rgb888_8bit: 1 <<< 0,
     yuv444_8bit: 1 <<< 1,
@@ -62,6 +64,10 @@ defmodule OrangePiZero3W.HDRProfile do
     yuv422_12bit: 1 <<< 10,
     yuv420_12bit: 1 <<< 11
   }
+
+  @pixel_format_bits Map.values(@pixel_formats)
+  @hdr_pixel_format_priority [:yuv422_10bit, :yuv420_10bit, :yuv444_10bit, :rgb888_10bit]
+  @sdr_pixel_format_priority [:rgb888_8bit, :yuv444_8bit, :yuv422_8bit, :yuv420_8bit]
 
   @eotf_values %{
     reserved: 0,
@@ -103,12 +109,14 @@ defmodule OrangePiZero3W.HDRProfile do
     limited: 2
   }
 
-  @picture_controls [
+  @picture_controls %{
     brightness: "brightness",
     contrast: "contrast",
     saturation: "saturation",
     hue: "hue"
-  ]
+  }
+
+  @plane_option_keys [:input, :eotf, :color_space, :color_range]
 
   @type dynamic_range :: :sdr | :hdr10 | :hdr10p | :hlg
   @type pixel_format ::
@@ -133,25 +141,63 @@ defmodule OrangePiZero3W.HDRProfile do
   def matches?(_), do: false
 
   @doc """
+  Decodes advertised `sunxi-drm` connector capabilities (`dynamicrange_support` and
+  `pixelformat_support`) from a connector struct or `Phosphor.DriverProfile` context map.
+  """
+  @spec capabilities(map()) ::
+          {:ok, %{dynamic_ranges: [dynamic_range()], pixel_formats: [pixel_format()]}}
+          | {:error, :missing_capabilities}
+  def capabilities(conn_or_ctx) when is_map(conn_or_ctx) do
+    props =
+      case conn_or_ctx do
+        %{properties: p} when is_map(p) ->
+          p
+
+        ctx ->
+          case resolve_optional_id(ctx, :connector_id, :connector) do
+            nil -> %{}
+            conn_id -> get_connector_props(ctx, conn_id)
+          end
+      end
+
+    dr_mask = extract_mask(props, "dynamicrange_support")
+    pf_mask = extract_mask(props, "pixelformat_support")
+
+    if is_nil(dr_mask) and is_nil(pf_mask) do
+      {:error, :missing_capabilities}
+    else
+      {:ok,
+       %{
+         dynamic_ranges:
+           if(is_integer(dr_mask), do: decode_dynamic_range_support(dr_mask), else: []),
+         pixel_formats:
+           if(is_integer(pf_mask), do: decode_pixel_format_support(pf_mask), else: [])
+       }}
+    end
+  end
+
+  @doc """
   Appends `sunxi-drm` HDR / SDR atomic properties to `atomic`.
 
   ## Context keys
     * `:connector_id` or `:connector` (required) - target HDMI connector
-    * `:plane_id` or `:plane` (optional) - primary/video plane for `EOTF`,
-      `COLOR_SPACE`, and `COLOR_RANGE`
+    * `:plane_id` or `:plane` (optional; required if plane options are explicitly provided) -
+      primary/video plane for `EOTF`, `COLOR_SPACE`, and `COLOR_RANGE`
+    * `:device` / `:topology` (optional) - used to inspect `"dynamicrange_support"` and
+      `"pixelformat_support"` properties when `:connector` is not populated
 
   ## Options
     * `:mode` - output link dynamic range: `:hdr10` (default), `:hlg`, `:hdr10p`, or `:sdr`
     * `:input` - source framebuffer transfer/colorspace preset: `:sdr` (default),
       `:hdr10` / `:pq`, or `:hlg`
-    * `:pixel_format` - connector wire format atom or integer bitmask (defaults to
-      `:yuv422_10bit` for HDR modes and `:rgb888_8bit` for `:sdr`)
+    * `:pixel_format` - connector wire format atom, `:auto` (default), or single-bit integer
+      mask. In `:auto` mode, selects the best supported format from `pixelformat_support`
+      (preferring `:yuv422_10bit` for HDR and `:rgb888_8bit` for SDR).
     * `:eotf` - explicit plane `"EOTF"` atom or integer (`0..20`)
     * `:color_space` - explicit plane `"COLOR_SPACE"` atom or integer (`0..20`)
     * `:color_range` - explicit plane `"COLOR_RANGE"` atom or integer (`0..20`)
-    * `:strict_capabilities` - when `true` (default) and `ctx.connector.properties`
-      exposes `"dynamicrange_support"` / `"pixelformat_support"`, rejects modes
-      unsupported by the sink/driver
+    * `:strict_capabilities` - when `true` (default) and connector properties expose
+      `"dynamicrange_support"` / `"pixelformat_support"`, rejects unsupported modes
     * `:atomic_module` - override `Phosphor.Atomic` (for testing)
   """
   @spec configure_hdr(term(), map(), keyword()) :: {:ok, term()} | {:error, term()}
@@ -160,29 +206,33 @@ defmodule OrangePiZero3W.HDRProfile do
     mode = Keyword.get(opts, :mode, :hdr10)
     input = Keyword.get(opts, :input, :sdr)
     strict? = Keyword.get(opts, :strict_capabilities, true)
+    plane_id = resolve_optional_id(ctx, :plane_id, :plane)
 
     with :ok <- ensure_atomic_module(atomic_mod),
          {:ok, conn_id} <- fetch_id(ctx, :connector_id, :connector, :missing_connector_id),
+         :ok <- validate_plane_presence(plane_id, opts),
          {:ok, dr_val} <- encode_dynamic_range(mode),
-         {:ok, pf_val} <-
-           encode_pixel_format(Keyword.get(opts, :pixel_format, default_pixel_format(mode))),
-         :ok <- maybe_check_capabilities(ctx, strict?, mode, dr_val, pf_val),
+         props = get_connector_props(ctx, conn_id),
+         pf_req =
+           resolve_pixel_format_request(Keyword.get(opts, :pixel_format, :auto), mode, props),
+         {:ok, pf_val} <- encode_pixel_format(pf_req),
+         :ok <- maybe_check_capabilities(props, strict?, mode, dr_val, pf_req, pf_val),
          {:ok, plane_props} <- resolve_plane_props(input, opts) do
       req =
         atomic
-        |> atomic_mod.set(conn_id, "dynamicrange", dr_val)
-        |> atomic_mod.set(conn_id, "pixelformat", pf_val)
+        |> atomic_mod.set_property(conn_id, "dynamicrange", dr_val)
+        |> atomic_mod.set_property(conn_id, "pixelformat", pf_val)
 
-      case resolve_optional_id(ctx, :plane_id, :plane) do
+      case plane_id do
         nil ->
           {:ok, req}
 
-        plane_id ->
+        pid ->
           req =
             req
-            |> atomic_mod.set(plane_id, "EOTF", plane_props.eotf)
-            |> atomic_mod.set(plane_id, "COLOR_SPACE", plane_props.color_space)
-            |> atomic_mod.set(plane_id, "COLOR_RANGE", plane_props.color_range)
+            |> atomic_mod.set_property(pid, "EOTF", plane_props.eotf)
+            |> atomic_mod.set_property(pid, "COLOR_SPACE", plane_props.color_space)
+            |> atomic_mod.set_property(pid, "COLOR_RANGE", plane_props.color_range)
 
           {:ok, req}
       end
@@ -205,7 +255,7 @@ defmodule OrangePiZero3W.HDRProfile do
          {:ok, updates} <- validate_picture_opts(opts) do
       req =
         Enum.reduce(updates, atomic, fn {prop_name, value}, acc ->
-          atomic_mod.set(acc, crtc_id, prop_name, value)
+          atomic_mod.set_property(acc, crtc_id, prop_name, value)
         end)
 
       {:ok, req}
@@ -233,7 +283,8 @@ defmodule OrangePiZero3W.HDRProfile do
   end
 
   @doc """
-  Encodes a dynamic range atom or bitmask to the `sunxi-drm` `"dynamicrange"` value.
+  Encodes a dynamic range atom or single-bit mask (`1`, `2`, `4`, `8`) to the
+  `sunxi-drm` `"dynamicrange"` value.
   """
   @spec encode_dynamic_range(dynamic_range() | pos_integer()) ::
           {:ok, pos_integer()} | {:error, {:invalid_mode, term()}}
@@ -244,14 +295,15 @@ defmodule OrangePiZero3W.HDRProfile do
     end
   end
 
-  def encode_dynamic_range(mask) when is_integer(mask) and mask > 0 and mask <= 31 do
+  def encode_dynamic_range(mask) when mask in @dynamic_range_bits do
     {:ok, mask}
   end
 
   def encode_dynamic_range(other), do: {:error, {:invalid_mode, other}}
 
   @doc """
-  Encodes a pixel format atom or bitmask to the `sunxi-drm` `"pixelformat"` value.
+  Encodes a pixel format atom or single-bit mask (`1..2048`, powers of two) to
+  the `sunxi-drm` `"pixelformat"` value.
   """
   @spec encode_pixel_format(pixel_format() | pos_integer()) ::
           {:ok, pos_integer()} | {:error, {:invalid_pixel_format, term()}}
@@ -262,14 +314,41 @@ defmodule OrangePiZero3W.HDRProfile do
     end
   end
 
-  def encode_pixel_format(mask) when is_integer(mask) and mask > 0 and mask <= 255 do
+  def encode_pixel_format(mask) when mask in @pixel_format_bits do
     {:ok, mask}
   end
 
   def encode_pixel_format(other), do: {:error, {:invalid_pixel_format, other}}
 
-  defp default_pixel_format(:sdr), do: :rgb888_8bit
-  defp default_pixel_format(_hdr), do: :yuv422_10bit
+  defp resolve_pixel_format_request(:auto, mode, props) do
+    priority =
+      if mode == :sdr or mode == 1 do
+        @sdr_pixel_format_priority
+      else
+        @hdr_pixel_format_priority
+      end
+
+    case extract_mask(props, "pixelformat_support") do
+      mask when is_integer(mask) and mask > 0 ->
+        supported = decode_pixel_format_support(mask)
+        Enum.find(priority, hd(priority), &(&1 in supported))
+
+      _ ->
+        hd(priority)
+    end
+  end
+
+  defp resolve_pixel_format_request(explicit, _mode, _props), do: explicit
+
+  defp validate_plane_presence(nil, opts) do
+    if Enum.any?(@plane_option_keys, &Keyword.has_key?(opts, &1)) do
+      {:error, :missing_plane_id}
+    else
+      :ok
+    end
+  end
+
+  defp validate_plane_presence(_plane_id, _opts), do: :ok
 
   defp resolve_plane_props(input, opts) do
     with {:ok, defaults} <- input_defaults(input),
@@ -316,47 +395,67 @@ defmodule OrangePiZero3W.HDRProfile do
 
   defp encode_table(val, _table, err_tag), do: {:error, {err_tag, val}}
 
-  defp maybe_check_capabilities(_ctx, false, _mode, _dr_val, _pf_val), do: :ok
+  defp maybe_check_capabilities(_props, false, _mode, _dr_val, _pf_req, _pf_val), do: :ok
 
-  defp maybe_check_capabilities(ctx, true, mode, dr_val, pf_val) do
-    props = get_connector_props(ctx)
-
+  defp maybe_check_capabilities(props, true, mode, dr_val, pf_req, pf_val) do
     with :ok <-
            check_mask(props, "dynamicrange_support", dr_val, {:unsupported_dynamic_range, mode}),
          :ok <-
-           check_mask(props, "pixelformat_support", pf_val, {:unsupported_pixel_format, pf_val}) do
+           check_mask(props, "pixelformat_support", pf_val, {:unsupported_pixel_format, pf_req}) do
       :ok
     end
   end
 
-  defp get_connector_props(%{connector: %{properties: props}}) when is_map(props), do: props
-  defp get_connector_props(_), do: %{}
+  defp get_connector_props(ctx, conn_id) do
+    cond do
+      is_map(get_in(ctx, [Access.key(:connector), Access.key(:properties)])) ->
+        ctx.connector.properties
+
+      is_map(get_in(ctx, [Access.key(:topology), Access.key(:object_properties), conn_id])) ->
+        ctx.topology.object_properties[conn_id]
+
+      is_map(get_in(ctx, [Access.key(:device), Access.key(:properties), conn_id])) ->
+        ctx.device.properties[conn_id]
+
+      true ->
+        %{}
+    end
+  end
+
+  defp extract_mask(props, key) when is_map(props) do
+    case Map.get(props, key) do
+      %{value: mask} when is_integer(mask) and mask >= 0 -> mask
+      mask when is_integer(mask) and mask >= 0 -> mask
+      _ -> nil
+    end
+  end
 
   defp check_mask(props, key, requested_bit, error_reason) do
-    case Map.get(props, key) do
-      %{value: mask} when is_integer(mask) and mask > 0 ->
+    case extract_mask(props, key) do
+      mask when is_integer(mask) and mask >= 0 ->
         if (mask &&& requested_bit) == requested_bit, do: :ok, else: {:error, error_reason}
 
-      mask when is_integer(mask) and mask > 0 ->
-        if (mask &&& requested_bit) == requested_bit, do: :ok, else: {:error, error_reason}
-
-      _ ->
+      nil ->
         :ok
     end
   end
 
   defp validate_picture_opts(opts) do
-    Enum.reduce_while(@picture_controls, {:ok, []}, fn {opt_key, prop_name}, {:ok, acc} ->
-      case Keyword.fetch(opts, opt_key) do
-        :error ->
-          {:cont, {:ok, acc}}
+    Enum.reduce_while(opts, {:ok, []}, fn
+      {:atomic_module, _}, {:ok, acc} ->
+        {:cont, {:ok, acc}}
 
-        {:ok, val} when is_integer(val) and val >= 0 and val <= 100 ->
-          {:cont, {:ok, [{prop_name, val} | acc]}}
+      {opt_key, val}, {:ok, acc} ->
+        case Map.fetch(@picture_controls, opt_key) do
+          {:ok, prop_name} when is_integer(val) and val >= 0 and val <= 100 ->
+            {:cont, {:ok, [{prop_name, val} | acc]}}
 
-        {:ok, bad} ->
-          {:halt, {:error, {:invalid_picture_control, opt_key, bad}}}
-      end
+          {:ok, _prop_name} ->
+            {:halt, {:error, {:invalid_picture_control, opt_key, val}}}
+
+          :error ->
+            {:halt, {:error, {:unknown_option, opt_key}}}
+        end
     end)
     |> case do
       {:ok, list} -> {:ok, Enum.reverse(list)}
@@ -365,12 +464,14 @@ defmodule OrangePiZero3W.HDRProfile do
   end
 
   defp ensure_atomic_module(mod) when is_atom(mod) do
-    if Code.ensure_loaded?(mod) and function_exported?(mod, :set, 4) do
+    if Code.ensure_loaded?(mod) and function_exported?(mod, :set_property, 4) do
       :ok
     else
       {:error, {:missing_atomic_module, mod}}
     end
   end
+
+  defp ensure_atomic_module(mod), do: {:error, {:missing_atomic_module, mod}}
 
   defp fetch_id(ctx, id_key, struct_key, err) do
     case resolve_optional_id(ctx, id_key, struct_key) do

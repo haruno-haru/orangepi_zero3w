@@ -60,9 +60,9 @@ OrangePiZero3W.summary()
 
 {:ok, zones} = OrangePiZero3W.Thermal.zones()
 {:ok, fan} = OrangePiZero3W.Fan.status()
-:ok = OrangePiZero3W.Fan.set_percent(50)
+:ok = OrangePiZero3W.Fan.set_percent(50, mode: :manual)
 {:ok, big} = OrangePiZero3W.CPU.cluster(:big)
-:ok = OrangePiZero3W.LED.set_trigger("status_led", "heartbeat")
+:ok = OrangePiZero3W.LED.set_trigger("heartbeat")
 ```
 
 ## License

@@ -15,7 +15,8 @@ defmodule OrangePiZero3W.Power do
           min_voltage_mv: non_neg_integer() | nil,
           max_voltage_mv: non_neg_integer() | nil,
           current_ma: non_neg_integer() | nil,
-          max_current_ma: non_neg_integer() | nil
+          max_current_ma: non_neg_integer() | nil,
+          power_mw: non_neg_integer() | nil
         }
 
   @doc """
@@ -25,18 +26,29 @@ defmodule OrangePiZero3W.Power do
     * `:sysfs_root` - override `/sys` root directory
   """
   @spec usb_pd(keyword()) :: {:ok, usb_pd_info()} | {:error, :enoent}
-  def usb_pd(opts \\ []) do
+  def usb_pd(opts \\ []) when is_list(opts) do
     with {:ok, {hwmon_id, dir, name}} <-
            Sysfs.find_hwmon(opts, &String.starts_with?(&1, "tcpm_source_psy")) do
+      v = opt_non_neg_int(Path.join(dir, "in0_input"))
+      c = opt_non_neg_int(Path.join(dir, "curr1_input"))
+
+      power_mw =
+        if is_integer(v) and is_integer(c) do
+          div(v * c, 1000)
+        else
+          nil
+        end
+
       {:ok,
        %{
          hwmon: hwmon_id,
          name: name,
-         voltage_mv: opt_non_neg_int(Path.join(dir, "in0_input")),
+         voltage_mv: v,
          min_voltage_mv: opt_non_neg_int(Path.join(dir, "in0_min")),
          max_voltage_mv: opt_non_neg_int(Path.join(dir, "in0_max")),
-         current_ma: opt_non_neg_int(Path.join(dir, "curr1_input")),
-         max_current_ma: opt_non_neg_int(Path.join(dir, "curr1_max"))
+         current_ma: c,
+         max_current_ma: opt_non_neg_int(Path.join(dir, "curr1_max")),
+         power_mw: power_mw
        }}
     end
   end

@@ -48,10 +48,18 @@ defmodule OrangePiZero3W.Board do
     * `:proc_root` - override `/proc` root directory (useful in tests)
   """
   @spec present?(keyword()) :: boolean()
-  def present?(opts \\ []) do
+  def present?(opts \\ []) when is_list(opts) do
     model = read_model(opts)
     compatible = read_compatible(opts)
-    model == @expected_model or @expected_compatible in compatible
+    matches_board?(model, compatible)
+  end
+
+  @doc """
+  Returns `true` if the given `%OrangePiZero3W.Board{}` identifies as an Orange Pi Zero 3W.
+  """
+  @spec matches?(t()) :: boolean()
+  def matches?(%__MODULE__{model: model, compatible: compatible}) do
+    matches_board?(model, compatible)
   end
 
   @doc """
@@ -62,7 +70,7 @@ defmodule OrangePiZero3W.Board do
     * `:sysfs_root` - override `/sys` root directory
   """
   @spec info(keyword()) :: {:ok, t()}
-  def info(opts \\ []) do
+  def info(opts \\ []) when is_list(opts) do
     model = read_model(opts)
     compatible = read_compatible(opts)
     {mem_total, mem_avail} = read_meminfo(opts)
@@ -90,11 +98,15 @@ defmodule OrangePiZero3W.Board do
   Reads the primary RTC device (`/sys/class/rtc/rtc0`).
   """
   @spec rtc(keyword()) :: {:ok, rtc_info()} | {:error, :enoent}
-  def rtc(opts \\ []) do
+  def rtc(opts \\ []) when is_list(opts) do
     case read_rtc(opts) do
       nil -> {:error, :enoent}
       info -> {:ok, info}
     end
+  end
+
+  defp matches_board?(model, compatible) do
+    model == @expected_model or @expected_compatible in compatible
   end
 
   defp read_model(opts) do
@@ -110,7 +122,7 @@ defmodule OrangePiZero3W.Board do
   defp read_compatible(opts) do
     path = Path.join([Sysfs.proc_root(opts), "device-tree", "compatible"])
 
-    case File.read(path) do
+    case Sysfs.read_bounded(path) do
       {:ok, raw} ->
         raw
         |> String.split(<<0>>, trim: true)
@@ -134,7 +146,7 @@ defmodule OrangePiZero3W.Board do
   defp read_meminfo(opts) do
     path = Path.join(Sysfs.proc_root(opts), "meminfo")
 
-    case File.read(path) do
+    case Sysfs.read_bounded(path) do
       {:ok, content} ->
         {parse_mem_kb(content, "MemTotal:"), parse_mem_kb(content, "MemAvailable:")}
 
@@ -171,7 +183,7 @@ defmodule OrangePiZero3W.Board do
     dir = Path.join([Sysfs.sysfs_root(opts), "class", "rtc", "rtc0"])
 
     if File.dir?(dir) do
-      %{
+      info = %{
         name: read_opt_string(Path.join(dir, "name")),
         date: read_opt_string(Path.join(dir, "date")),
         time: read_opt_string(Path.join(dir, "time")),
@@ -183,6 +195,8 @@ defmodule OrangePiZero3W.Board do
             _ -> nil
           end
       }
+
+      if Enum.all?(Map.values(info), &is_nil/1), do: nil, else: info
     else
       nil
     end

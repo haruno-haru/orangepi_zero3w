@@ -10,6 +10,8 @@ defmodule OrangePiZero3W.CPU do
 
   alias OrangePiZero3W.Sysfs
 
+  @max_fallback_khz 10_000_000
+
   defmodule Cluster do
     @moduledoc "A Linux cpufreq policy cluster."
 
@@ -48,12 +50,12 @@ defmodule OrangePiZero3W.CPU do
     * `:sysfs_root` - override `/sys` root directory
   """
   @spec clusters(keyword()) :: {:ok, [Cluster.t()]}
-  def clusters(opts \\ []) do
+  def clusters(opts \\ []) when is_list(opts) do
     dir = Path.join([Sysfs.sysfs_root(opts), "devices", "system", "cpu", "cpufreq"])
 
     list =
       dir
-      |> Sysfs.list_matching("policy")
+      |> Sysfs.list_indexed("policy")
       |> Enum.flat_map(fn path ->
         case read_cluster(path) do
           {:ok, cluster} -> [cluster]
@@ -69,7 +71,7 @@ defmodule OrangePiZero3W.CPU do
   (e.g. `"policy0"`, `"policy6"`).
   """
   @spec cluster(Cluster.name(), keyword()) :: {:ok, Cluster.t()} | {:error, :enoent}
-  def cluster(target, opts \\ []) do
+  def cluster(target, opts \\ []) when is_list(opts) do
     {:ok, list} = clusters(opts)
 
     case Enum.find(list, fn c -> c.name == target or c.policy == target end) do
@@ -79,15 +81,94 @@ defmodule OrangePiZero3W.CPU do
   end
 
   @doc """
-  Changes the scaling governor for the specified cluster after verifying that
-  the requested governor is listed in `scaling_available_governors`.
+  Changes the scaling governor for one cluster (`:little`, `:big`, `"policy0"`) or
+  all clusters (`:all`) after verifying that the governor is listed in
+  `scaling_available_governors`. Accepts string or atom governor names.
   """
-  @spec set_governor(Cluster.name(), String.t(), keyword()) :: :ok | {:error, term()}
+  @spec set_governor(Cluster.name() | :all, String.t() | atom(), keyword()) ::
+          :ok | {:error, term()}
   def set_governor(target, governor, opts \\ [])
 
-  def set_governor(target, governor, opts) when is_binary(governor) and governor != "" do
-    with {:ok, c} <- cluster(target, opts),
-         true <- governor in c.available_governors do
+  def set_governor(target, governor, opts)
+      when is_atom(governor) and not is_nil(governor) and is_list(opts) do
+    set_governor(target, Atom.to_string(governor), opts)
+  end
+
+  def set_governor(:all, governor, opts)
+      when is_binary(governor) and governor != "" and is_list(opts) do
+    {:ok, list} = clusters(opts)
+
+    if list == [] do
+      {:error, :enoent}
+    else
+      Enum.reduce_while(list, :ok, fn c, :ok ->
+        case apply_governor(c, governor, opts) do
+          :ok -> {:cont, :ok}
+          error -> {:halt, error}
+        end
+      end)
+    end
+  end
+
+  def set_governor(target, governor, opts)
+      when is_binary(governor) and governor != "" and is_list(opts) do
+    with {:ok, c} <- cluster(target, opts) do
+      apply_governor(c, governor, opts)
+    end
+  end
+
+  def set_governor(_, _, _), do: {:error, :invalid_argument}
+
+  @doc """
+  Sets `scaling_min_freq` and/or `scaling_max_freq` (in kHz) for a cluster or `:all`.
+
+  Writes limits in safe order and attempts best-effort rollback if a two-file update
+  fails halfway through.
+
+  ## Options
+    * `:min_khz` - minimum frequency in kHz
+    * `:max_khz` - maximum frequency in kHz
+    * `:sysfs_root` - override `/sys` root directory
+  """
+  @spec set_frequency_limits(Cluster.name() | :all, keyword()) :: :ok | {:error, term()}
+  def set_frequency_limits(target, opts) when is_list(opts) do
+    if not Keyword.keyword?(opts) do
+      {:error, :invalid_argument}
+    else
+      min_req = Keyword.get(opts, :min_khz)
+      max_req = Keyword.get(opts, :max_khz)
+
+      if is_nil(min_req) and is_nil(max_req) do
+        {:error, :invalid_argument}
+      else
+        case target do
+          :all ->
+            {:ok, list} = clusters(opts)
+
+            if list == [] do
+              {:error, :enoent}
+            else
+              Enum.reduce_while(list, :ok, fn c, :ok ->
+                case apply_limits(c, min_req, max_req, opts) do
+                  :ok -> {:cont, :ok}
+                  error -> {:halt, error}
+                end
+              end)
+            end
+
+          _ ->
+            with {:ok, c} <- cluster(target, opts) do
+              apply_limits(c, min_req, max_req, opts)
+            end
+        end
+      end
+    end
+  end
+
+  def set_frequency_limits(_, _), do: {:error, :invalid_argument}
+
+  defp apply_governor(c, governor, opts) do
+    if governor in c.available_governors do
       path =
         Path.join([
           Sysfs.sysfs_root(opts),
@@ -101,57 +182,59 @@ defmodule OrangePiZero3W.CPU do
 
       Sysfs.write_value(path, governor)
     else
-      false -> {:error, {:unsupported_governor, governor}}
-      error -> error
+      {:error, {:unsupported_governor, governor}}
     end
   end
 
-  def set_governor(_, _, _), do: {:error, :invalid_argument}
+  defp apply_limits(c, min_req, max_req, opts) do
+    with {:ok, eff_min, eff_max} <- validate_limits(c, min_req, max_req) do
+      base = Path.join([Sysfs.sysfs_root(opts), "devices", "system", "cpu", "cpufreq", c.policy])
 
-  @doc """
-  Sets `scaling_min_freq` and/or `scaling_max_freq` (in kHz) for a cluster.
+      case {min_req, max_req} do
+        {nil, _} ->
+          Sysfs.write_value(Path.join(base, "scaling_max_freq"), eff_max)
 
-  ## Options
-    * `:min_khz` - minimum frequency in kHz
-    * `:max_khz` - maximum frequency in kHz
-    * `:sysfs_root` - override `/sys` root directory
-  """
-  @spec set_frequency_limits(Cluster.name(), keyword()) :: :ok | {:error, term()}
-  def set_frequency_limits(target, opts) when is_list(opts) do
-    min_req = Keyword.get(opts, :min_khz)
-    max_req = Keyword.get(opts, :max_khz)
+        {_, nil} ->
+          Sysfs.write_value(Path.join(base, "scaling_min_freq"), eff_min)
 
-    if is_nil(min_req) and is_nil(max_req) do
-      {:error, :invalid_argument}
-    else
-      with {:ok, c} <- cluster(target, opts),
-           {:ok, eff_min, eff_max} <- validate_limits(c, min_req, max_req) do
-        base =
-          Path.join([Sysfs.sysfs_root(opts), "devices", "system", "cpu", "cpufreq", c.policy])
+        {_, _} ->
+          max_first? = is_nil(c.max_khz) or eff_min > c.max_khz
 
-        # Write in safe order so min never momentarily exceeds current max.
-        writes =
-          cond do
-            not is_nil(max_req) and not is_nil(min_req) and not is_nil(c.max_khz) and
-                eff_min > c.max_khz ->
-              [{"scaling_max_freq", eff_max}, {"scaling_min_freq", eff_min}]
+          primary =
+            if max_first?,
+              do: [
+                {"scaling_max_freq", eff_max, c.max_khz},
+                {"scaling_min_freq", eff_min, c.min_khz}
+              ],
+              else: [
+                {"scaling_min_freq", eff_min, c.min_khz},
+                {"scaling_max_freq", eff_max, c.max_khz}
+              ]
 
-            not is_nil(min_req) and not is_nil(max_req) ->
-              [{"scaling_min_freq", eff_min}, {"scaling_max_freq", eff_max}]
+          case write_pair_with_rollback(base, primary) do
+            :ok ->
+              :ok
 
-            not is_nil(min_req) ->
-              [{"scaling_min_freq", eff_min}]
+            {:error, :einval} ->
+              # Retry in opposite order in case kernel thermal limits moved concurrently.
+              write_pair_with_rollback(base, Enum.reverse(primary))
 
-            true ->
-              [{"scaling_max_freq", eff_max}]
+            error ->
+              error
           end
+      end
+    end
+  end
 
-        Enum.reduce_while(writes, :ok, fn {file, val}, :ok ->
-          case Sysfs.write_value(Path.join(base, file), val) do
-            :ok -> {:cont, :ok}
-            error -> {:halt, error}
-          end
-        end)
+  defp write_pair_with_rollback(base, [{f1, v1, prev1}, {f2, v2, _prev2}]) do
+    with :ok <- Sysfs.write_value(Path.join(base, f1), v1) do
+      case Sysfs.write_value(Path.join(base, f2), v2) do
+        :ok ->
+          :ok
+
+        error ->
+          if is_integer(prev1), do: _ = Sysfs.write_value(Path.join(base, f1), prev1)
+          error
       end
     end
   end
@@ -172,15 +255,18 @@ defmodule OrangePiZero3W.CPU do
 
   defp check_freq_opt(nil, _avail, _err), do: :ok
 
-  defp check_freq_opt(val, avail, err) when is_integer(val) and val > 0 do
+  defp check_freq_opt(val, avail, err)
+       when is_integer(val) and val > 0 and val <= @max_fallback_khz do
     if avail == [] or val in avail do
       :ok
     else
-      {:error, {err, val}}
+      {:error, {err, val, avail}}
     end
   end
 
-  defp check_freq_opt(val, _avail, err), do: {:error, {err, val}}
+  defp check_freq_opt(val, avail, err) do
+    if avail == [], do: {:error, {err, val}}, else: {:error, {err, val, avail}}
+  end
 
   defp read_cluster(path) do
     policy = Path.basename(path)

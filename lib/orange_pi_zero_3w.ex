@@ -33,7 +33,9 @@ defmodule OrangePiZero3W do
   @doc """
   Collects a fault-tolerant snapshot across all hardware subsystems.
 
-  Missing or unavailable subsystems return `{:error, reason}` rather than raising.
+  Optional hardware subsystems (`:fan`, `:led`, `:power`) return `{:ok, value}` or
+  `{:error, reason}`; collection subsystems (`:thermals`, `:cpu`) return lists;
+  `:hci_controller` returns the attached HCI controller name or `nil`.
 
   ## Options
     * `:sysfs_root` - override `/sys` root directory
@@ -41,14 +43,14 @@ defmodule OrangePiZero3W do
     * `:led` - status LED name to inspect (default `"status_led"`)
   """
   @spec summary(keyword()) :: map()
-  def summary(opts \\ []) do
+  def summary(opts \\ []) when is_list(opts) do
     led_name = Keyword.get(opts, :led, "status_led")
     {:ok, board} = Board.info(opts)
     {:ok, thermals} = Thermal.zones(opts)
     {:ok, clusters} = CPU.clusters(opts)
 
     %{
-      present: Board.present?(opts),
+      present: Board.matches?(board),
       board: board,
       thermals: thermals,
       fan: Fan.status(opts),
@@ -68,9 +70,15 @@ defmodule OrangePiZero3W do
     * `:name` - supervisor name (default `OrangePiZero3W.Supervisor`)
   """
   @spec child_spec(keyword()) :: Supervisor.child_spec()
-  def child_spec(opts \\ []) do
+  def child_spec(opts \\ []) when is_list(opts) do
+    id =
+      case Keyword.get(opts, :name) do
+        nil -> OrangePiZero3W.Supervisor
+        name -> name
+      end
+
     %{
-      id: Keyword.get(opts, :name, OrangePiZero3W.Supervisor),
+      id: id,
       start: {__MODULE__, :start_link, [opts]},
       type: :supervisor
     }
@@ -80,13 +88,24 @@ defmodule OrangePiZero3W do
   Starts a supervisor managing configured board daemons (such as Bluetooth).
   """
   @spec start_link(keyword()) :: Supervisor.on_start()
-  def start_link(opts \\ []) do
+  def start_link(opts \\ []) when is_list(opts) do
     children =
       case Keyword.get(opts, :bluetooth, false) do
-        false -> []
-        nil -> []
-        true -> [Bluetooth]
-        bt_opts when is_list(bt_opts) -> [{Bluetooth, bt_opts}]
+        false ->
+          []
+
+        nil ->
+          []
+
+        true ->
+          [Bluetooth]
+
+        bt_opts when is_list(bt_opts) ->
+          [{Bluetooth, bt_opts}]
+
+        other ->
+          raise ArgumentError,
+                "invalid :bluetooth option (expected boolean or keyword list), got: #{inspect(other)}"
       end
 
     sup_opts =
